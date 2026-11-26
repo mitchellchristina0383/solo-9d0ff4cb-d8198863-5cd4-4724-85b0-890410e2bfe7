@@ -1,12 +1,16 @@
 """端到端试跑脚本（对运行中的服务发真实 HTTP 请求）。
 
-覆盖需求中的两个关键场景，外加结束标记/报错的额度归还核对：
+覆盖额度协议的四个基础场景，外加改稿特性的三个场景：
 
   A. 两个请求争用最后一个名额（总量=1，看谁先拿到、另一个保留输出并等待，
      调额后从原处续写）；
   B. 解码中调额（在途步照常结算，调小后新步挂起，再调大后续写）；
   C. 结束标记 EOS：归还名额、不扣账；
-  D. 解码器报错：归还名额、不扣账，请求置 failed。
+  D. 解码器报错：归还名额、不扣账，请求置 failed；
+  E. 解码中（首个正文词元扣账前）改稿：新稿另领名额，有空额时在旧步结束前
+     开跑；旧步迟到词元被丢弃、名额只归还一次，输出只含新稿；
+  F. 首个正文词元已扣账后改稿 -> 409，原稿/输出/额度保留，原请求不重复执行；
+  G. 旧步迟到的 EOS / 报错不能结束或失败新稿；终态请求改稿 -> 409。
 
 用法：
     python tests/run_tests.py                 # 默认 http://127.0.0.1:8000
@@ -76,6 +80,73 @@ async def wait_in_flight(client: httpx.AsyncClient, request_id: str) -> dict:
             return last
         await asyncio.sleep(STEP / 4)
     raise CheckFailure(f"request {request_id} never entered decoding state: {last}")
+
+
+async def wait_reserved(
+    client: httpx.AsyncClient, group: str, count: int, timeout: float = 6.0
+) -> dict:
+    """轮询组状态直到 reserved_slots == count（用于证明新旧步同时占名额）。"""
+    deadline = asyncio.get_running_loop().time() + timeout
+    last: dict = {}
+    while asyncio.get_running_loop().time() < deadline:
+        last = (await client.get(f"/groups/{group}")).json()
+        if last["reserved_slots"] == count:
+            return last
+        await asyncio.sleep(0.02)
+    raise CheckFailure(
+        f"group {group} reserved_slots never reached {count}: last={last}"
+    )
+
+
+async def wait_used_at_least(
+    client: httpx.AsyncClient, request_id: str, count: int, timeout: float = 6.0
+) -> dict:
+    """轮询请求直到 used_tokens >= count，返回完整请求快照。"""
+    deadline = asyncio.get_running_loop().time() + timeout
+    last: dict = {}
+    while asyncio.get_running_loop().time() < deadline:
+        last = (await client.get(f"/requests/{request_id}")).json()
+        if last["used_tokens"] >= count:
+            return last
+        await asyncio.sleep(0.02)
+    raise CheckFailure(
+        f"request {request_id} used_tokens never reached {count}: last={last}"
+    )
+
+
+async def wait_event(
+    client: httpx.AsyncClient,
+    request_id: str,
+    code: str,
+    count: int = 1,
+    timeout: float = 6.0,
+) -> list[dict]:
+    """轮询事件列表直到出现至少 count 条指定 code 的事件。"""
+    deadline = asyncio.get_running_loop().time() + timeout
+    last: list[dict] = []
+    while asyncio.get_running_loop().time() < deadline:
+        last = (await client.get(f"/requests/{request_id}/events")).json()
+        hits = [e for e in last if e["code"] == code]
+        if len(hits) >= count:
+            return hits
+        await asyncio.sleep(0.02)
+    raise CheckFailure(
+        f"request {request_id} event {code!r} x{count} not observed: {last}"
+    )
+
+
+async def wait_orphan_drained(
+    client: httpx.AsyncClient, request_id: str, timeout: float = 6.0
+) -> dict:
+    """等待所有旧稿在途步结算完（orphan_steps == 0）。"""
+    deadline = asyncio.get_running_loop().time() + timeout
+    last: dict = {}
+    while asyncio.get_running_loop().time() < deadline:
+        last = (await client.get(f"/requests/{request_id}")).json()
+        if last["orphan_steps"] == 0:
+            return last
+        await asyncio.sleep(0.02)
+    raise CheckFailure(f"request {request_id} orphan steps did not drain: {last}")
 
 
 async def scenario_a_contention(client: httpx.AsyncClient) -> None:
@@ -285,6 +356,209 @@ async def scenario_d_error_releases_slot(client: httpx.AsyncClient) -> None:
     )
 
 
+async def scenario_e_revise_during_decode(client: httpx.AsyncClient) -> None:
+    print("\n=== 场景 E：解码中换稿（新稿另领名额并发先跑，旧步迟到词元被隔离）===")
+    group = f"e2e-revise-{uuid.uuid4().hex[:8]}"
+    old_delay, new_delay = 0.7, 0.12
+
+    await client.patch(f"/groups/{group}/quota", json={"total_tokens": 6})
+    r = (
+        await client.post(
+            "/requests",
+            json={
+                "group": group,
+                "prompt": "E-OLD-PROMPT",
+                "draft_label": "EOLD",
+                "max_tokens": 4,
+                "eos_after": 3,
+                "step_delay": old_delay,
+            },
+        )
+    ).json()
+    rid = r["id"]
+    print(f"    创建请求 r={rid}，原稿第一步解码耗时 {old_delay}s（足够改稿）")
+
+    await wait_in_flight(client, rid)
+    before = (await client.get(f"/groups/{group}")).json()
+    check(before["reserved_slots"] == 1, f"改稿前旧步占着 1 个名额（reserved={before['reserved_slots']}）")
+
+    rv = await client.post(
+        f"/requests/{rid}/revise",
+        json={"prompt": "ENEW-PROMPT", "step_delay": new_delay},
+    )
+    check(rv.status_code == 200, f"首个正文词元扣账前改稿返回 200（实际 {rv.status_code}）")
+    rb = rv.json()
+    check(rb["id"] == rid and rb["revision"] == 2, "沿用原请求 ID，稿本号变为 2")
+    check(rb["orphan_steps"] == 1 and rb["in_flight"] is True, "旧在途步被记为 1 个 orphan，仍显示 in_flight")
+
+    # 关键：组内出现 2 个预留名额 = 旧步的原名额 + 新稿另领的名额同时存在
+    g2 = await wait_reserved(client, group, 2)
+    check(g2["reserved_slots"] == 2, "有空额时新稿在旧步结束前另领名额开跑（reserved=2）")
+
+    # 新稿很快产出第一个词元（远早于 0.7s 旧步结束），且带新稿前缀
+    first = await wait_used_at_least(client, rid, 1)
+    check(first["orphan_steps"] == 1, "新稿出词时旧步仍未结束（orphan_steps=1）")
+    check(
+        first["output_tokens"][0] == "ENEW-PROMPT#tok1",
+        f"第一个词元来自新稿（{first['output_tokens'][:1]}）",
+    )
+
+    # 旧步在 ~0.7s 醒来，迟到的原稿词元被丢弃，恰好记录一次
+    hits = await wait_event(client, rid, "orphan_token_discarded")
+    check(len(hits) == 1 and hits[0]["revision"] == 1, "旧稿 r1 迟到词元恰好被隔离一次")
+    check(
+        hits[0].get("detail", {}).get("payload") == "EOLD#tok1",
+        f"被丢弃的是原稿第一步词元（detail={hits[0].get('detail')}）",
+    )
+
+    end = await settle(client, rid)
+    check(end["status"] == "completed" and end["used_tokens"] == 3,
+          f"新稿按自身配置产出 3 词元后遇 EOS 完成（{end['status']}, used={end['used_tokens']}）")
+    end_req = (await client.get(f"/requests/{rid}")).json()
+    check(
+        end_req["output_tokens"] == ["ENEW-PROMPT#tok1", "ENEW-PROMPT#tok2", "ENEW-PROMPT#tok3"],
+        f"输出全部来自新稿且连续（{end_req['output_tokens']}）",
+    )
+    check("EOLD#tok1" not in end_req["output_tokens"], "原稿迟到词元没有改写输出")
+
+    drained = await wait_orphan_drained(client, rid)
+    check(drained["orphan_steps"] == 0, "旧步结算后 orphan_steps 归零")
+    final = (await client.get(f"/groups/{group}")).json()
+    check(
+        final["used_tokens"] == 3 and final["reserved_slots"] == 0 and final["available_tokens"] == 3,
+        f"旧名额只归还一次、无泄漏（used={final['used_tokens']}, reserved={final['reserved_slots']}, available={final['available_tokens']}）",
+    )
+
+
+async def scenario_f_revise_after_first_charge(client: httpx.AsyncClient) -> None:
+    print("\n=== 场景 F：首个正文词元已扣账后改稿 -> 409，原稿/输出/额度保留 ===")
+    group = f"e2e-409-{uuid.uuid4().hex[:8]}"
+    # 总额=1：第一个词元扣账后 available=0，请求稳定挂起在 waiting，额度快照不变
+    await client.patch(f"/groups/{group}/quota", json={"total_tokens": 1})
+    r = (
+        await client.post(
+            "/requests",
+            json={
+                "group": group,
+                "prompt": "F-ORIGINAL",
+                "max_tokens": 3,
+                "step_delay": 0.05,
+            },
+        )
+    ).json()
+    rid = r["id"]
+
+    await wait_state(client, rid, expected_used=1, statuses={"waiting"})
+    before_req = (await client.get(f"/requests/{rid}")).json()
+    before_g = (await client.get(f"/groups/{group}")).json()
+    check(before_req["output_tokens"] == ["tok1"], "前置：首个正文词元已产出并扣账")
+    check(
+        (before_g["used_tokens"], before_g["reserved_slots"], before_g["available_tokens"]) == (1, 0, 0),
+        f"前置额度 used=1/reserved=0/available=0（{before_g}）",
+    )
+
+    resp = await client.post(f"/requests/{rid}/revise", json={"prompt": "F-NEW"})
+    check(resp.status_code == 409, f"首词扣账后改稿返回 409（实际 {resp.status_code}）")
+    patch = await client.patch(f"/requests/{rid}", json={"prompt": "F-NEW"})
+    check(patch.status_code == 409, f"PATCH 别名同样返回 409（实际 {patch.status_code}）")
+
+    after_req = (await client.get(f"/requests/{rid}")).json()
+    after_g = (await client.get(f"/groups/{group}")).json()
+    check(after_req["prompt"] == "F-ORIGINAL", "409 后提示词仍是原稿")
+    check(after_req["revision"] == 1, "409 后稿本号仍为 1")
+    check(after_req["output_tokens"] == ["tok1"], "409 后已有输出原样保留")
+    check(
+        (after_g["used_tokens"], after_g["reserved_slots"], after_g["available_tokens"]) == (1, 0, 0),
+        "409 后组额度分文不动",
+    )
+
+    # 调高额度让原请求跑完：若 409 曾误起新协程，会出现重复词元/重复扣账
+    await client.patch(f"/groups/{group}/quota", json={"total_tokens": 5})
+    end = await settle(client, rid)
+    end_req = (await client.get(f"/requests/{rid}")).json()
+    check(
+        end["status"] == "limit" and end["used_tokens"] == 3
+        and end_req["output_tokens"] == ["tok1", "tok2", "tok3"],
+        f"原请求唯一协程续跑到上限，无重复词元（{end['status']}, {end_req['output_tokens']}）",
+    )
+    final_g = (await client.get(f"/groups/{group}")).json()
+    check(
+        final_g["used_tokens"] == 3 and final_g["reserved_slots"] == 0,
+        f"只扣了 3 个词元、无名额泄漏（used={final_g['used_tokens']}, reserved={final_g['reserved_slots']}）",
+    )
+
+
+async def scenario_g_stale_eos_and_error(client: httpx.AsyncClient) -> None:
+    print("\n=== 场景 G：旧步迟到的 EOS / 报错不能结束或失败新稿；终态改稿 409 ===")
+
+    # G1：旧稿第一步注定返回 EOS（eos_after=0），在途时改稿
+    group = f"e2e-stale-eos-{uuid.uuid4().hex[:8]}"
+    await client.patch(f"/groups/{group}/quota", json={"total_tokens": 3})
+    rid = (
+        await client.post(
+            "/requests",
+            json={"group": group, "prompt": "G-OLD-EOS", "max_tokens": 5,
+                  "eos_after": 0, "step_delay": 0.6},
+        )
+    ).json()["id"]
+    await wait_in_flight(client, rid)
+    rv = await client.post(
+        f"/requests/{rid}/revise",
+        json={"prompt": "G-NEW-EOS", "eos_after": 1, "fail_after": None, "step_delay": 0.08},
+    )
+    check(rv.status_code == 200, "G1 EOS 旧步在途时改稿 200")
+    end = await settle(client, rid)
+    end_req = (await client.get(f"/requests/{rid}")).json()
+    check(end["status"] == "completed", f"G1 由新稿 EOS 正常完成，而非被旧 EOS 提前结束（{end['status']}）")
+    check(end_req["output_tokens"] == ["G-NEW-EOS#tok1"], f"G1 输出 {end_req['output_tokens']}")
+    hits = await wait_event(client, rid, "orphan_eos_discarded")
+    check(len(hits) == 1 and hits[0]["revision"] == 1, "G1 旧稿迟到 EOS 恰好被隔离一次")
+    await wait_orphan_drained(client, rid)
+    g = (await client.get(f"/groups/{group}")).json()
+    check((g["used_tokens"], g["reserved_slots"]) == (1, 0), f"G1 额度干净（{g['used_tokens']},{g['reserved_slots']}）")
+
+    # G2：旧稿第一步注定报错（fail_after=0），在途时改稿
+    group = f"e2e-stale-err-{uuid.uuid4().hex[:8]}"
+    await client.patch(f"/groups/{group}/quota", json={"total_tokens": 3})
+    rid = (
+        await client.post(
+            "/requests",
+            json={"group": group, "prompt": "G-OLD-ERR", "max_tokens": 5,
+                  "fail_after": 0, "step_delay": 0.6},
+        )
+    ).json()["id"]
+    await wait_in_flight(client, rid)
+    rv = await client.post(
+        f"/requests/{rid}/revise",
+        json={"prompt": "G-NEW-OK", "eos_after": 1, "fail_after": None, "step_delay": 0.08},
+    )
+    check(rv.status_code == 200, "G2 报错旧步在途时改稿 200")
+    end = await settle(client, rid)
+    end_req = (await client.get(f"/requests/{rid}")).json()
+    check(end["status"] == "completed" and end["error"] is None,
+          f"G2 新稿照常完成且无错误，不被旧报错带失败（{end['status']}, error={end['error']}）")
+    check(end_req["output_tokens"] == ["G-NEW-OK#tok1"], f"G2 输出 {end_req['output_tokens']}")
+    hits = await wait_event(client, rid, "orphan_error_discarded")
+    check(len(hits) == 1 and hits[0]["revision"] == 1, "G2 旧稿迟到报错恰好被隔离一次")
+    await wait_orphan_drained(client, rid)
+    g = (await client.get(f"/groups/{group}")).json()
+    check((g["used_tokens"], g["reserved_slots"]) == (1, 0), f"G2 额度干净（{g['used_tokens']},{g['reserved_slots']}）")
+
+    # G3：已结束请求改稿 -> 409
+    group = f"e2e-term-{uuid.uuid4().hex[:8]}"
+    await client.patch(f"/groups/{group}/quota", json={"total_tokens": 3})
+    rid = (
+        await client.post(
+            "/requests",
+            json={"group": group, "prompt": "G-DONE", "max_tokens": 3,
+                  "eos_after": 0, "step_delay": 0.02},
+        )
+    ).json()["id"]
+    await settle(client, rid)
+    resp = await client.post(f"/requests/{rid}/revise", json={"prompt": "G-X"})
+    check(resp.status_code == 409, f"G3 终态请求改稿返回 409（实际 {resp.status_code}）")
+
+
 async def main() -> int:
     async with httpx.AsyncClient(base_url=BASE_URL, timeout=10.0) as client:
         try:
@@ -300,12 +574,15 @@ async def main() -> int:
             scenario_b_adjust_during_decode,
             scenario_c_eos_releases_slot,
             scenario_d_error_releases_slot,
+            scenario_e_revise_during_decode,
+            scenario_f_revise_after_first_charge,
+            scenario_g_stale_eos_and_error,
         ):
             try:
                 await scenario(client)
-            except CheckFailure as exc:
+            except Exception as exc:  # 含 CheckFailure 与意外错误：记录后继续其余场景
                 failures += 1
-                print(f"    !! 场景失败: {exc}")
+                print(f"    !! 场景失败: {type(exc).__name__}: {exc}")
 
         print("\n=== 服务端留存的全部请求与组状态 ===")
         for req in (await client.get("/requests")).json():
