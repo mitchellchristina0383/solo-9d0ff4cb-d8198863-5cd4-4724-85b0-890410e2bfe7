@@ -1,0 +1,17 @@
+services:
+  inference-node:
+    build: .
+    image: shared-summary-node:latest
+    container_name: shared-summary-node
+    ports:
+      - "8000:8000"
+    volumes:
+      # 本地试跑时可直接改代码；纯镜像运行可删掉此挂载
+      - ./app:/srv/app:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/docs')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+    restart: unless-stopped
